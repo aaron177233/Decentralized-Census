@@ -10,10 +10,17 @@
 (define-constant err-already-submitted (err u105))
 (define-constant err-invalid-age (err u106))
 (define-constant err-invalid-location (err u107))
+(define-constant err-insufficient-funds (err u108))
+(define-constant err-reward-already-claimed (err u109))
+(define-constant err-no-reward-available (err u110))
+(define-constant err-invalid-reward-amount (err u111))
 
 (define-data-var census-active bool false)
 (define-data-var total-participants uint u0)
 (define-data-var census-round uint u1)
+(define-data-var total-reward-pool uint u0)
+(define-data-var base-reward-amount uint u1000000)
+(define-data-var verification-bonus uint u500000)
 
 (define-map participants
   { participant: principal }
@@ -61,6 +68,16 @@
   { authorized: bool }
 )
 
+(define-map reward-claims
+  { participant: principal, census-round: uint }
+  { claimed: bool, amount: uint, claim-height: uint }
+)
+
+(define-map census-reward-pools
+  { census-round: uint }
+  { total-pool: uint, base-reward: uint, verification-bonus: uint, distributed: uint }
+)
+
 (define-read-only (get-participant (participant principal))
   (map-get? participants { participant: participant })
 )
@@ -102,6 +119,30 @@
     entry (is-eq (get census-round entry) (var-get census-round))
     false
   )
+)
+
+(define-read-only (get-reward-pool-info (round uint))
+  (map-get? census-reward-pools { census-round: round })
+)
+
+(define-read-only (get-reward-claim (participant principal) (round uint))
+  (map-get? reward-claims { participant: participant, census-round: round })
+)
+
+(define-read-only (get-total-reward-pool)
+  (var-get total-reward-pool)
+)
+
+(define-read-only (get-base-reward-amount)
+  (var-get base-reward-amount)
+)
+
+(define-read-only (get-verification-bonus)
+  (var-get verification-bonus)
+)
+
+(define-read-only (has-claimed-reward (participant principal) (round uint))
+  (default-to false (get claimed (map-get? reward-claims { participant: participant, census-round: round })))
 )
 
 (define-private (validate-age (age uint))
@@ -169,10 +210,33 @@
   )
 )
 
+(define-private (calculate-participant-reward (participant principal))
+  (let (
+    (participant-data (unwrap! (map-get? participants { participant: participant }) u0))
+    (is-verified (get verified participant-data))
+    (base-reward (var-get base-reward-amount))
+    (bonus (var-get verification-bonus))
+  )
+    (if is-verified
+      (+ base-reward bonus)
+      base-reward
+    )
+  )
+)
+
 (define-public (start-census)
   (begin
     (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
     (var-set census-active true)
+    (map-set census-reward-pools
+      { census-round: (var-get census-round) }
+      {
+        total-pool: (var-get total-reward-pool),
+        base-reward: (var-get base-reward-amount),
+        verification-bonus: (var-get verification-bonus),
+        distributed: u0
+      }
+    )
     (ok true)
   )
 )
@@ -322,4 +386,79 @@
     total-participants: (var-get total-participants),
     current-round: (var-get census-round)
   }
+)
+
+(define-public (set-reward-amounts (base-reward uint) (bonus uint))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (asserts! (> base-reward u0) err-invalid-reward-amount)
+    (var-set base-reward-amount base-reward)
+    (var-set verification-bonus bonus)
+    (ok true)
+  )
+)
+
+(define-public (fund-reward-pool (amount uint))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (asserts! (> amount u0) err-invalid-reward-amount)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set total-reward-pool (+ (var-get total-reward-pool) amount))
+    (ok true)
+  )
+)
+
+(define-public (claim-reward (census-round-to-claim uint))
+  (let (
+    (participant tx-sender)
+    (current-round (var-get census-round))
+    (participant-data (unwrap! (map-get? participants { participant: participant }) err-not-found))
+    (reward-amount (calculate-participant-reward participant))
+    (already-claimed (has-claimed-reward participant census-round-to-claim))
+  )
+    (asserts! (< census-round-to-claim current-round) err-census-not-active)
+    (asserts! (is-eq (get census-round participant-data) census-round-to-claim) err-not-found)
+    (asserts! (not already-claimed) err-reward-already-claimed)
+    (asserts! (>= (var-get total-reward-pool) reward-amount) err-insufficient-funds)
+    
+    (try! (as-contract (stx-transfer? reward-amount tx-sender participant)))
+    (var-set total-reward-pool (- (var-get total-reward-pool) reward-amount))
+    
+    (map-set reward-claims
+      { participant: participant, census-round: census-round-to-claim }
+      { claimed: true, amount: reward-amount, claim-height: stacks-block-height }
+    )
+    
+    (ok reward-amount)
+  )
+)
+
+(define-public (withdraw-unused-funds (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (>= (var-get total-reward-pool) amount) err-insufficient-funds)
+    (try! (as-contract (stx-transfer? amount tx-sender contract-owner)))
+    (var-set total-reward-pool (- (var-get total-reward-pool) amount))
+    (ok true)
+  )
+)
+
+(define-public (batch-verify-participants (participants-list (list 50 principal)))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (ok (map verify-single-participant participants-list))
+  )
+)
+
+(define-private (verify-single-participant (participant principal))
+  (match (map-get? participants { participant: participant })
+    entry (begin
+      (map-set participants
+        { participant: participant }
+        (merge entry { verified: true })
+      )
+      true
+    )
+    false
+  )
 )
