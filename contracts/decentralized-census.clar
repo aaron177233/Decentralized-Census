@@ -14,6 +14,8 @@
 (define-constant err-reward-already-claimed (err u109))
 (define-constant err-no-reward-available (err u110))
 (define-constant err-invalid-reward-amount (err u111))
+(define-constant err-insufficient-reputation (err u112))
+(define-constant err-invalid-score (err u113))
 
 (define-data-var census-active bool false)
 (define-data-var total-participants uint u0)
@@ -21,6 +23,8 @@
 (define-data-var total-reward-pool uint u0)
 (define-data-var base-reward-amount uint u1000000)
 (define-data-var verification-bonus uint u500000)
+(define-data-var reputation-threshold uint u75)
+(define-data-var max-reputation-score uint u100)
 
 (define-map participants
   { participant: principal }
@@ -76,6 +80,33 @@
 (define-map census-reward-pools
   { census-round: uint }
   { total-pool: uint, base-reward: uint, verification-bonus: uint, distributed: uint }
+)
+
+(define-map reputation-scores
+  { participant: principal }
+  { 
+    total-score: uint, 
+    submissions-count: uint, 
+    verifications-count: uint,
+    consistency-score: uint,
+    last-updated: uint,
+    trust-tier: (string-ascii 20)
+  }
+)
+
+(define-map reputation-history
+  { participant: principal, census-round: uint }
+  { 
+    submission-score: uint,
+    verification-bonus-score: uint,
+    consistency-bonus: uint,
+    total-round-score: uint
+  }
+)
+
+(define-map trust-tiers
+  { tier-name: (string-ascii 20) }
+  { min-score: uint, max-score: uint, reward-multiplier: uint }
 )
 
 (define-read-only (get-participant (participant principal))
@@ -143,6 +174,40 @@
 
 (define-read-only (has-claimed-reward (participant principal) (round uint))
   (default-to false (get claimed (map-get? reward-claims { participant: participant, census-round: round })))
+)
+
+(define-read-only (get-reputation-score (participant principal))
+  (map-get? reputation-scores { participant: participant })
+)
+
+(define-read-only (get-reputation-history (participant principal) (round uint))
+  (map-get? reputation-history { participant: participant, census-round: round })
+)
+
+(define-read-only (get-trust-tier-info (tier-name (string-ascii 20)))
+  (map-get? trust-tiers { tier-name: tier-name })
+)
+
+(define-read-only (get-participant-trust-tier (participant principal))
+  (match (map-get? reputation-scores { participant: participant })
+    rep-data (get trust-tier rep-data)
+    "newcomer"
+  )
+)
+
+(define-read-only (get-reputation-threshold)
+  (var-get reputation-threshold)
+)
+
+(define-read-only (is-trusted-participant (participant principal))
+  (let (
+    (rep-data (map-get? reputation-scores { participant: participant }))
+  )
+    (match rep-data
+      data (>= (get total-score data) (var-get reputation-threshold))
+      false
+    )
+  )
 )
 
 (define-private (validate-age (age uint))
@@ -216,11 +281,113 @@
     (is-verified (get verified participant-data))
     (base-reward (var-get base-reward-amount))
     (bonus (var-get verification-bonus))
+    (rep-multiplier (get-reputation-reward-multiplier participant))
   )
-    (if is-verified
-      (+ base-reward bonus)
-      base-reward
+    (let (
+      (basic-reward (if is-verified (+ base-reward bonus) base-reward))
     )
+      (/ (* basic-reward rep-multiplier) u100)
+    )
+  )
+)
+
+(define-private (get-reputation-reward-multiplier (participant principal))
+  (let (
+    (trust-tier (get-participant-trust-tier participant))
+  )
+    (match (map-get? trust-tiers { tier-name: trust-tier })
+      tier-data (get reward-multiplier tier-data)
+      u100
+    )
+  )
+)
+
+(define-private (calculate-submission-score (age uint) (household-size uint))
+  (let (
+    (age-score (if (and (>= age u18) (<= age u80)) u15 u10))
+    (household-score (if (and (>= household-size u1) (<= household-size u8)) u10 u5))
+  )
+    (+ age-score household-score)
+  )
+)
+
+(define-private (determine-trust-tier (total-score uint))
+  (if (>= total-score u90)
+    "champion"
+    (if (>= total-score u75)
+      "veteran"
+      (if (>= total-score u50)
+        "trusted"
+        (if (>= total-score u25)
+          "regular"
+          "newcomer"
+        )
+      )
+    )
+  )
+)
+
+(define-private (update-participant-reputation (participant principal))
+  (let (
+    (current-round (var-get census-round))
+    (participant-data (unwrap! (map-get? participants { participant: participant }) false))
+    (is-verified (get verified participant-data))
+    (age (get age participant-data))
+    (household-size (get household-size participant-data))
+    (base-score (calculate-submission-score age household-size))
+    (verification-bonus-score (if is-verified u15 u0))
+    (total-round-score (+ base-score verification-bonus-score))
+  )
+    (let (
+      (current-rep (default-to 
+        { total-score: u0, submissions-count: u0, verifications-count: u0, 
+          consistency-score: u0, last-updated: u0, trust-tier: "newcomer" }
+        (map-get? reputation-scores { participant: participant })
+      ))
+      (new-total-score (+ (get total-score current-rep) total-round-score))
+      (new-submissions (+ (get submissions-count current-rep) u1))
+      (new-verifications (if is-verified (+ (get verifications-count current-rep) u1) (get verifications-count current-rep)))
+      (consistency-bonus (calculate-consistency-bonus participant current-round))
+      (final-score (+ new-total-score consistency-bonus))
+      (new-tier (determine-trust-tier final-score))
+    )
+      (map-set reputation-scores
+        { participant: participant }
+        {
+          total-score: final-score,
+          submissions-count: new-submissions,
+          verifications-count: new-verifications,
+          consistency-score: consistency-bonus,
+          last-updated: stacks-block-height,
+          trust-tier: new-tier
+        }
+      )
+      (map-set reputation-history
+        { participant: participant, census-round: current-round }
+        {
+          submission-score: base-score,
+          verification-bonus-score: verification-bonus-score,
+          consistency-bonus: consistency-bonus,
+          total-round-score: (+ total-round-score consistency-bonus)
+        }
+      )
+      true
+    )
+  )
+)
+
+(define-private (calculate-consistency-bonus (participant principal) (current-round uint))
+  (if (> current-round u1)
+    (let (
+      (previous-round (- current-round u1))
+      (previous-history (map-get? reputation-history { participant: participant, census-round: previous-round }))
+    )
+      (match previous-history
+        history u5
+        u0
+      )
+    )
+    u0
   )
 )
 
@@ -237,6 +404,7 @@
         distributed: u0
       }
     )
+    (unwrap-panic (initialize-trust-tiers))
     (ok true)
   )
 )
@@ -300,6 +468,7 @@
     (increment-occupation-count occupation)
     (increment-age-group-count age)
     (var-set total-participants (+ (var-get total-participants) u1))
+    (update-participant-reputation tx-sender)
     
     (ok true)
   )
@@ -460,5 +629,101 @@
       true
     )
     false
+  )
+)
+
+(define-private (initialize-trust-tiers)
+  (begin
+    (map-set trust-tiers { tier-name: "newcomer" } { min-score: u0, max-score: u24, reward-multiplier: u100 })
+    (map-set trust-tiers { tier-name: "regular" } { min-score: u25, max-score: u49, reward-multiplier: u110 })
+    (map-set trust-tiers { tier-name: "trusted" } { min-score: u50, max-score: u74, reward-multiplier: u125 })
+    (map-set trust-tiers { tier-name: "veteran" } { min-score: u75, max-score: u89, reward-multiplier: u150 })
+    (map-set trust-tiers { tier-name: "champion" } { min-score: u90, max-score: u100, reward-multiplier: u200 })
+    (ok true)
+  )
+)
+
+(define-public (set-reputation-threshold (new-threshold uint))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (asserts! (and (>= new-threshold u0) (<= new-threshold u100)) err-invalid-score)
+    (var-set reputation-threshold new-threshold)
+    (ok true)
+  )
+)
+
+(define-public (adjust-trust-tier (tier-name (string-ascii 20)) (min-score uint) (max-score uint) (multiplier uint))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (asserts! (> multiplier u0) err-invalid-score)
+    (asserts! (<= min-score max-score) err-invalid-score)
+    (map-set trust-tiers 
+      { tier-name: tier-name }
+      { min-score: min-score, max-score: max-score, reward-multiplier: multiplier }
+    )
+    (ok true)
+  )
+)
+
+(define-public (recalculate-participant-tier (participant principal))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (match (map-get? reputation-scores { participant: participant })
+      rep-data (let (
+        (total-score (get total-score rep-data))
+        (new-tier (determine-trust-tier total-score))
+      )
+        (map-set reputation-scores
+          { participant: participant }
+          (merge rep-data { trust-tier: new-tier })
+        )
+        (ok new-tier)
+      )
+      err-not-found
+    )
+  )
+)
+
+(define-public (get-top-participants (limit uint))
+  (begin
+    (asserts! (<= limit u100) err-invalid-data)
+    (ok "Use reputation queries to access participant data")
+  )
+)
+
+(define-public (reset-participant-reputation (participant principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-delete reputation-scores { participant: participant })
+    (ok true)
+  )
+)
+
+(define-read-only (get-weighted-location-count (location (string-ascii 50)) (round uint))
+  (let (
+    (base-count (get-location-count location round))
+  )
+    base-count
+  )
+)
+
+(define-read-only (calculate-trust-score (participant principal))
+  (match (map-get? reputation-scores { participant: participant })
+    rep-data (let (
+      (submissions (get submissions-count rep-data))
+      (verifications (get verifications-count rep-data))
+      (base-score (get total-score rep-data))
+    )
+      (if (> submissions u0)
+        (let (
+          (verification-rate (/ (* verifications u100) submissions))
+          (bonus (if (>= verification-rate u80) u5 u0))
+        )
+          (+ base-score bonus)
+        )
+        base-score
+      )
+    )
+    u0
   )
 )
