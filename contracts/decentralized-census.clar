@@ -16,6 +16,10 @@
 (define-constant err-invalid-reward-amount (err u111))
 (define-constant err-insufficient-reputation (err u112))
 (define-constant err-invalid-score (err u113))
+(define-constant err-invalid-referrer (err u114))
+(define-constant err-self-referral (err u115))
+(define-constant err-referral-limit-reached (err u116))
+(define-constant err-already-has-referrer (err u117))
 
 (define-data-var census-active bool false)
 (define-data-var total-participants uint u0)
@@ -25,6 +29,9 @@
 (define-data-var verification-bonus uint u500000)
 (define-data-var reputation-threshold uint u75)
 (define-data-var max-reputation-score uint u100)
+(define-data-var referral-bonus uint u200000)
+(define-data-var max-referrals-per-user uint u10)
+(define-data-var total-referrals uint u0)
 
 (define-map participants
   { participant: principal }
@@ -107,6 +114,35 @@
 (define-map trust-tiers
   { tier-name: (string-ascii 20) }
   { min-score: uint, max-score: uint, reward-multiplier: uint }
+)
+
+(define-map referral-relationships
+  { referred: principal }
+  { 
+    referrer: principal,
+    referral-height: uint,
+    census-round-joined: uint,
+    bonus-claimed: bool
+  }
+)
+
+(define-map referrer-stats
+  { referrer: principal }
+  { 
+    total-referrals: uint,
+    successful-referrals: uint,
+    total-bonus-earned: uint,
+    current-round-referrals: uint
+  }
+)
+
+(define-map referral-bonuses
+  { referrer: principal, census-round: uint }
+  { 
+    referrals-this-round: uint,
+    bonuses-earned: uint,
+    bonuses-claimed: uint
+  }
 )
 
 (define-read-only (get-participant (participant principal))
@@ -208,6 +244,30 @@
       false
     )
   )
+)
+
+(define-read-only (get-referral-relationship (participant principal))
+  (map-get? referral-relationships { referred: participant })
+)
+
+(define-read-only (get-referrer-stats (referrer principal))
+  (map-get? referrer-stats { referrer: referrer })
+)
+
+(define-read-only (get-referral-bonuses (referrer principal) (round uint))
+  (map-get? referral-bonuses { referrer: referrer, census-round: round })
+)
+
+(define-read-only (get-total-referrals)
+  (var-get total-referrals)
+)
+
+(define-read-only (get-referral-bonus-amount)
+  (var-get referral-bonus)
+)
+
+(define-read-only (has-referrer (participant principal))
+  (is-some (map-get? referral-relationships { referred: participant }))
 )
 
 (define-private (validate-age (age uint))
@@ -391,6 +451,61 @@
   )
 )
 
+(define-private (process-referral-bonus (referred principal))
+  (match (map-get? referral-relationships { referred: referred })
+    relationship (let (
+      (referrer (get referrer relationship))
+      (current-round (var-get census-round))
+      (bonus-amount (var-get referral-bonus))
+      (current-stats (default-to 
+        { total-referrals: u0, successful-referrals: u0, total-bonus-earned: u0, current-round-referrals: u0 }
+        (map-get? referrer-stats { referrer: referrer })
+      ))
+      (current-bonus (default-to 
+        { referrals-this-round: u0, bonuses-earned: u0, bonuses-claimed: u0 }
+        (map-get? referral-bonuses { referrer: referrer, census-round: current-round })
+      ))
+    )
+      (begin
+        (map-set referrer-stats
+          { referrer: referrer }
+          {
+            total-referrals: (get total-referrals current-stats),
+            successful-referrals: (+ (get successful-referrals current-stats) u1),
+            total-bonus-earned: (+ (get total-bonus-earned current-stats) bonus-amount),
+            current-round-referrals: (get current-round-referrals current-stats)
+          }
+        )
+        (map-set referral-bonuses
+          { referrer: referrer, census-round: current-round }
+          {
+            referrals-this-round: (+ (get referrals-this-round current-bonus) u1),
+            bonuses-earned: (+ (get bonuses-earned current-bonus) bonus-amount),
+            bonuses-claimed: (get bonuses-claimed current-bonus)
+          }
+        )
+        true
+      )
+    )
+    false
+  )
+)
+
+(define-private (validate-referrer (referrer principal) (referred principal))
+  (let (
+    (referrer-stats-data (map-get? referrer-stats { referrer: referrer }))
+  )
+    (and
+      (not (is-eq referrer referred))
+      (has-participant-submitted referrer)
+      (or
+        (is-none referrer-stats-data)
+        (< (get total-referrals (unwrap-panic referrer-stats-data)) (var-get max-referrals-per-user))
+      )
+    )
+  )
+)
+
 (define-public (start-census)
   (begin
     (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
@@ -469,6 +584,7 @@
     (increment-age-group-count age)
     (var-set total-participants (+ (var-get total-participants) u1))
     (update-participant-reputation tx-sender)
+    (process-referral-bonus tx-sender)
     
     (ok true)
   )
@@ -722,6 +838,127 @@
           (+ base-score bonus)
         )
         base-score
+      )
+    )
+    u0
+  )
+)
+
+(define-public (register-referral (referrer principal))
+  (begin
+    (asserts! (var-get census-active) err-census-not-active)
+    (asserts! (not (has-participant-submitted tx-sender)) err-already-submitted)
+    (asserts! (not (has-referrer tx-sender)) err-already-has-referrer)
+    (asserts! (not (is-eq referrer tx-sender)) err-self-referral)
+    (asserts! (validate-referrer referrer tx-sender) err-invalid-referrer)
+    
+    (let (
+      (current-round (var-get census-round))
+      (current-stats (default-to 
+        { total-referrals: u0, successful-referrals: u0, total-bonus-earned: u0, current-round-referrals: u0 }
+        (map-get? referrer-stats { referrer: referrer })
+      ))
+    )
+      (map-set referral-relationships
+        { referred: tx-sender }
+        {
+          referrer: referrer,
+          referral-height: stacks-block-height,
+          census-round-joined: current-round,
+          bonus-claimed: false
+        }
+      )
+      (map-set referrer-stats
+        { referrer: referrer }
+        {
+          total-referrals: (+ (get total-referrals current-stats) u1),
+          successful-referrals: (get successful-referrals current-stats),
+          total-bonus-earned: (get total-bonus-earned current-stats),
+          current-round-referrals: (+ (get current-round-referrals current-stats) u1)
+        }
+      )
+      (var-set total-referrals (+ (var-get total-referrals) u1))
+      (ok true)
+    )
+  )
+)
+
+(define-public (claim-referral-bonuses (census-round-to-claim uint))
+  (let (
+    (referrer tx-sender)
+    (bonus-data (unwrap! (map-get? referral-bonuses { referrer: referrer, census-round: census-round-to-claim }) err-not-found))
+    (bonuses-earned (get bonuses-earned bonus-data))
+    (bonuses-claimed (get bonuses-claimed bonus-data))
+    (unclaimed-amount (- bonuses-earned bonuses-claimed))
+  )
+    (asserts! (> unclaimed-amount u0) err-no-reward-available)
+    (asserts! (>= (var-get total-reward-pool) unclaimed-amount) err-insufficient-funds)
+    
+    (try! (as-contract (stx-transfer? unclaimed-amount tx-sender referrer)))
+    (var-set total-reward-pool (- (var-get total-reward-pool) unclaimed-amount))
+    
+    (map-set referral-bonuses
+      { referrer: referrer, census-round: census-round-to-claim }
+      (merge bonus-data { bonuses-claimed: bonuses-earned })
+    )
+    
+    (ok unclaimed-amount)
+  )
+)
+
+(define-public (set-referral-bonus (new-bonus uint))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (asserts! (> new-bonus u0) err-invalid-reward-amount)
+    (var-set referral-bonus new-bonus)
+    (ok true)
+  )
+)
+
+(define-public (set-max-referrals (new-max uint))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (asserts! (> new-max u0) err-invalid-data)
+    (var-set max-referrals-per-user new-max)
+    (ok true)
+  )
+)
+
+(define-public (get-referral-depth (participant principal))
+  (let (
+    (level-1 (get-referral-relationship participant))
+  )
+    (match level-1
+      rel-1 (let (
+        (referrer-1 (get referrer rel-1))
+        (level-2 (get-referral-relationship referrer-1))
+      )
+        (match level-2
+          rel-2 (ok u2)
+          (ok u1)
+        )
+      )
+      (ok u0)
+    )
+  )
+)
+
+(define-read-only (get-referral-network-size (referrer principal))
+  (match (map-get? referrer-stats { referrer: referrer })
+    stats (get total-referrals stats)
+    u0
+  )
+)
+
+(define-read-only (get-referral-success-rate (referrer principal))
+  (match (map-get? referrer-stats { referrer: referrer })
+    stats (let (
+      (total (get total-referrals stats))
+      (successful (get successful-referrals stats))
+    )
+      (if (> total u0)
+        (/ (* successful u100) total)
+        u0
       )
     )
     u0
