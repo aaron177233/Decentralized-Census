@@ -964,3 +964,28 @@
     u0
   )
 )
+
+(define-data-var dataset-version uint u0)
+(define-data-var current-dataset-root (optional (buff 32)) none)
+(define-map dataset-anchors { version: uint } { root: (buff 32), height: uint })
+
+(define-read-only (get-current-dataset-anchor)
+  (match (map-get? dataset-anchors { version: (var-get dataset-version) })
+    entry (some { version: (var-get dataset-version), root: (get root entry), height: (get height entry) })
+    none
+  )
+)
+
+(define-read-only (get-dataset-anchor (v uint))
+  (map-get? dataset-anchors { version: v })
+)
+
+(define-public (set-dataset-anchor (new-root (buff 32)))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (var-set dataset-version (+ (var-get dataset-version) u1))
+    (map-set dataset-anchors { version: (var-get dataset-version) } { root: new-root, height: stacks-block-height })
+    (var-set current-dataset-root (some new-root))
+    (ok (var-get dataset-version))
+  )
+)
