@@ -989,3 +989,69 @@
     (ok (var-get dataset-version))
   )
 )
+
+(define-data-var next-proposal-id uint u0)
+(define-map anchor-proposals { id: uint } { root: (buff 32), proposer: principal, proposal-height: uint, status: (string-ascii 10) })
+
+(define-read-only (get-anchor-proposal (id uint))
+  (map-get? anchor-proposals { id: id })
+)
+
+(define-read-only (get-next-proposal-id)
+  (var-get next-proposal-id)
+)
+
+(define-public (propose-dataset-anchor (root (buff 32)))
+  (begin
+    (asserts! (or (is-admin tx-sender) (is-trusted-participant tx-sender) (is-eq tx-sender contract-owner)) err-insufficient-reputation)
+    (let (
+      (new-id (+ (var-get next-proposal-id) u1))
+    )
+      (var-set next-proposal-id new-id)
+      (map-set anchor-proposals
+        { id: new-id }
+        { root: root, proposer: tx-sender, proposal-height: stacks-block-height, status: "pending" }
+      )
+      (ok new-id)
+    )
+  )
+)
+
+(define-public (approve-dataset-anchor (id uint))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (match (map-get? anchor-proposals { id: id })
+      prop (begin
+        (asserts! (is-eq (get status prop) "pending") err-invalid-data)
+        (match (set-dataset-anchor (get root prop))
+          version (begin
+            (map-set anchor-proposals
+              { id: id }
+              (merge prop { status: "approved" })
+            )
+            (ok version)
+          )
+          e (err e)
+        )
+      )
+      err-not-found
+    )
+  )
+)
+
+(define-public (reject-dataset-anchor (id uint))
+  (begin
+    (asserts! (or (is-eq tx-sender contract-owner) (is-admin tx-sender)) err-owner-only)
+    (match (map-get? anchor-proposals { id: id })
+      prop (begin
+        (asserts! (is-eq (get status prop) "pending") err-invalid-data)
+        (map-set anchor-proposals
+          { id: id }
+          (merge prop { status: "rejected" })
+        )
+        (ok true)
+      )
+      err-not-found
+    )
+  )
+)
